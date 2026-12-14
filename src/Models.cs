@@ -20,6 +20,7 @@ namespace RigolWaveStream
         public long Sequence { get; set; }
         public DateTime TimestampUtc { get; set; }
         public bool Connected { get; set; }
+        public bool Paused { get; set; }
         public string Model { get; set; }
         public string Serial { get; set; }
         public string Error { get; set; }

@@ -17,8 +17,11 @@ namespace RigolWaveStream
         private readonly WaveRenderer _renderer;
         private readonly double _targetFps;
         private readonly ManualResetEventSlim _stop = new ManualResetEventSlim(false);
+        private readonly ManualResetEventSlim _resumeEvent = new ManualResetEventSlim(false);
+        private readonly object _pauseLock = new object();
 
         private Thread _thread;
+        private bool _pauseRequested;
         private ScopeLink _link;
         private Metadata _metadata = new Metadata();
         private long _metadataDueAt;
@@ -49,72 +52,232 @@ namespace RigolWaveStream
         public void Stop()
         {
             _stop.Set();
+            _resumeEvent.Set();
             if (_thread != null)
             {
                 _thread.Join(3000);
             }
         }
 
+        /// <summary>
+        /// Toggles the paused/released state. Returns true when a pause was requested.
+        /// The actual remote release happens on the collector thread before it waits.
+        /// </summary>
+        public bool TogglePaused()
+        {
+            lock (_pauseLock)
+            {
+                _pauseRequested = !_pauseRequested;
+                if (_pauseRequested)
+                {
+                    _resumeEvent.Reset();
+                }
+                else
+                {
+                    _resumeEvent.Set();
+                }
+                return _pauseRequested;
+            }
+        }
+
+        public bool PauseRequested
+        {
+            get
+            {
+                lock (_pauseLock)
+                {
+                    return _pauseRequested;
+                }
+            }
+        }
+
         private void Run()
         {
-            while (!_stop.IsSet)
+            try
+            {
+                while (!_stop.IsSet)
+                {
+                    if (PauseRequested)
+                    {
+                        EnterPausedMode();
+                        WaitHandle.WaitAny(new WaitHandle[] { _resumeEvent.WaitHandle, _stop.WaitHandle });
+                        if (_stop.IsSet)
+                        {
+                            break;
+                        }
+                        LeavePausedMode();
+                        continue;
+                    }
+
+                    try
+                    {
+                        if (_link == null)
+                        {
+                            Connect();
+                            _lastLoggedError = null;
+                        }
+
+                        long cycleStart = System.Diagnostics.Stopwatch.GetTimestamp();
+
+                        if (System.Diagnostics.Stopwatch.GetTimestamp() >= _metadataDueAt)
+                        {
+                            UpdateMetadata();
+                        }
+
+                        byte[] ch1 = _metadata.Ch1Enabled ? ReadWave(1) : null;
+                        byte[] ch2 = _metadata.Ch2Enabled ? ReadWave(2) : null;
+
+                        DateTime now = DateTime.UtcNow;
+                        if (_previousFrameUtc != default(DateTime))
+                        {
+                            double seconds = (now - _previousFrameUtc).TotalSeconds;
+                            if (seconds > 0.0001)
+                            {
+                                double instant = 1.0 / seconds;
+                                _fps = _fps <= 0 ? instant : (_fps * 0.9 + instant * 0.1);
+                            }
+                        }
+                        _previousFrameUtc = now;
+
+                        WaveFrame frame = BuildFrame(ch1, ch2, now);
+                        byte[] jpeg = null;
+                        try
+                        {
+                            jpeg = _renderer.Render(frame);
+                        }
+                        catch (Exception renderError)
+                        {
+                            Log("render error: " + Describe(renderError));
+                        }
+
+                        _store.Update(frame, jpeg);
+
+                        double targetPeriodMs = 1000.0 / _targetFps;
+                        double elapsedMs = (System.Diagnostics.Stopwatch.GetTimestamp() - cycleStart) * 1000.0
+                                           / System.Diagnostics.Stopwatch.Frequency;
+                        int sleepMs = (int)Math.Floor(targetPeriodMs - elapsedMs);
+                        if (sleepMs > 0)
+                        {
+                            _stop.Wait(sleepMs);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        HandleCommunicationError(ex);
+                    }
+                }
+            }
+            finally
+            {
+                ReleaseLinkAndReturnLocal();
+            }
+        }
+
+        private void EnterPausedMode()
+        {
+            if (_link != null)
             {
                 try
                 {
-                    if (_link == null)
-                    {
-                        Connect();
-                        _lastLoggedError = null;
-                    }
-
-                    long cycleStart = System.Diagnostics.Stopwatch.GetTimestamp();
-
-                    if (System.Diagnostics.Stopwatch.GetTimestamp() >= _metadataDueAt)
-                    {
-                        UpdateMetadata();
-                    }
-
-                    byte[] ch1 = _metadata.Ch1Enabled ? ReadWave(1) : null;
-                    byte[] ch2 = _metadata.Ch2Enabled ? ReadWave(2) : null;
-
-                    DateTime now = DateTime.UtcNow;
-                    if (_previousFrameUtc != default(DateTime))
-                    {
-                        double seconds = (now - _previousFrameUtc).TotalSeconds;
-                        if (seconds > 0.0001)
-                        {
-                            double instant = 1.0 / seconds;
-                            _fps = _fps <= 0 ? instant : (_fps * 0.9 + instant * 0.1);
-                        }
-                    }
-                    _previousFrameUtc = now;
-
-                    WaveFrame frame = BuildFrame(ch1, ch2, now);
-                    byte[] jpeg = null;
-                    try
-                    {
-                        jpeg = _renderer.Render(frame);
-                    }
-                    catch (Exception renderError)
-                    {
-                        Log("render error: " + Describe(renderError));
-                    }
-
-                    _store.Update(frame, jpeg);
-
-                    double targetPeriodMs = 1000.0 / _targetFps;
-                    double elapsedMs = (System.Diagnostics.Stopwatch.GetTimestamp() - cycleStart) * 1000.0
-                                       / System.Diagnostics.Stopwatch.Frequency;
-                    int sleepMs = (int)Math.Floor(targetPeriodMs - elapsedMs);
-                    if (sleepMs > 0)
-                    {
-                        _stop.Wait(sleepMs);
-                    }
+                    _link.Write(":KEY:LOCK DISable");
+                    _link.Write(":KEY:FORCe");
+                    Log("paused; front panel released");
                 }
                 catch (Exception ex)
                 {
+                    Log("cannot release front panel: " + Describe(ex));
                     HandleCommunicationError(ex);
                 }
+            }
+            else
+            {
+                Log("paused");
+            }
+
+            WaveFrame source = _store.SnapshotFrame();
+            WaveFrame pausedFrame = CopyFrame(source, true);
+            try
+            {
+                _store.Update(pausedFrame, _renderer.Render(pausedFrame));
+            }
+            catch
+            {
+                _store.Update(pausedFrame, null);
+            }
+
+            _previousFrameUtc = default(DateTime);
+            _fps = 0;
+        }
+
+        private void LeavePausedMode()
+        {
+            try
+            {
+                if (_link == null)
+                {
+                    Connect();
+                    _lastLoggedError = null;
+                }
+                else
+                {
+                    _link.Write(":RUN");
+                    _metadataDueAt = 0;
+                }
+
+                _previousFrameUtc = default(DateTime);
+                _fps = 0;
+                Log("resumed");
+            }
+            catch (Exception ex)
+            {
+                HandleCommunicationError(ex);
+            }
+        }
+
+        private WaveFrame CopyFrame(WaveFrame source, bool paused)
+        {
+            return new WaveFrame
+            {
+                Sequence = ++_sequence,
+                TimestampUtc = DateTime.UtcNow,
+                Connected = source != null && source.Connected,
+                Paused = paused,
+                Model = source != null ? source.Model : _model,
+                Serial = source != null ? source.Serial : _serial,
+                Error = source != null ? source.Error : null,
+                Points = source != null ? source.Points : 0,
+                Fps = 0,
+                TimebaseSecPerDiv = source != null ? source.TimebaseSecPerDiv : _metadata.TimebaseSecPerDiv,
+                SampleRate = source != null ? source.SampleRate : _metadata.SampleRate,
+                Ch1 = source != null ? source.Ch1 : null,
+                Ch2 = source != null ? source.Ch2 : null
+            };
+        }
+
+        private void ReleaseLinkAndReturnLocal()
+        {
+            ScopeLink link = _link;
+            _link = null;
+            if (link == null)
+            {
+                return;
+            }
+
+            try
+            {
+                link.Write(":KEY:LOCK DISable");
+                link.Write(":KEY:FORCe");
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                link.Dispose();
+            }
+            catch
+            {
             }
         }
 
@@ -174,6 +337,7 @@ namespace RigolWaveStream
                 Sequence = ++_sequence,
                 TimestampUtc = now,
                 Connected = true,
+                Paused = false,
                 Model = _model,
                 Serial = _serial,
                 Error = null,

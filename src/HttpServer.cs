@@ -27,6 +27,9 @@ namespace RigolWaveStream
   #bar { flex: 0 0 auto; display: flex; flex-wrap: wrap; gap: 4px 18px; align-items: baseline; padding: 6px 14px; background: #111518; border-bottom: 1px solid #26302d; }
   #bar b { color: #ffd84a; }
   #status { color: #8fb3a8; font-size: 13px; }
+  #pause { margin-left: auto; cursor: pointer; font: inherit; font-size: 13px; color: #dce6e2; background: #18201d; border: 1px solid #3a4a44; border-radius: 4px; padding: 3px 12px; white-space: nowrap; }
+  #pause:hover { border-color: #74c7ff; }
+  #pause.paused { background: #ffd84a; color: #111; border-color: #ffd84a; font-weight: bold; }
   a { color: #74c7ff; text-decoration: none; font-size: 13px; }
   a:hover { text-decoration: underline; }
   #stage { flex: 1 1 auto; min-height: 0; display: flex; align-items: center; justify-content: center; padding: 0 8px 8px; box-sizing: border-box; }
@@ -39,28 +42,76 @@ namespace RigolWaveStream
   <span id="status">connecting...</span>
   <a href="/frame.json" target="_blank">frame.json</a>
   <a href="/status.json" target="_blank">status.json</a>
+  <button id="pause" type="button" title="空格键切换">暂停 / 释放面板</button>
 </div>
 <main id="stage">
   <img id="view" src="/stream.mjpeg" alt="live waveform stream">
 </main>
 <script>
-(async function poll() {
-  const el = document.getElementById('status');
+const pauseButton = document.getElementById('pause');
+const statusEl = document.getElementById('status');
+let paused = false;
+let busy = false;
+
+function applyPaused(value) {
+  paused = !!value;
+  pauseButton.textContent = paused ? '恢复采集' : '暂停 / 释放面板';
+  pauseButton.classList.toggle('paused', paused);
+  pauseButton.setAttribute('aria-pressed', paused ? 'true' : 'false');
+}
+
+async function refreshStatus() {
   try {
     const response = await fetch('/status.json', { cache: 'no-store' });
     const s = await response.json();
-    if (!s.connected) {
-      el.style.color = '#ff8a8a';
-      el.textContent = 'OFFLINE ' + (s.error || '');
+    const effectivePaused = s.paused || s.pause_requested;
+    applyPaused(effectivePaused);
+    if (effectivePaused) {
+      statusEl.style.color = '#ffd84a';
+      statusEl.textContent = '已暂停 · 前面板已释放（空格恢复）';
+    } else if (!s.connected) {
+      statusEl.style.color = '#ff8a8a';
+      statusEl.textContent = 'OFFLINE ' + (s.error || '');
     } else {
-      el.style.color = '#8fb3a8';
-      el.textContent = s.model + ' · ' + s.points + ' pts · ' + s.fps.toFixed(1) + ' fps · seq ' + s.sequence;
+      statusEl.style.color = '#8fb3a8';
+      statusEl.textContent = s.model + ' · ' + s.points + ' pts · ' + s.fps.toFixed(1) + ' fps · seq ' + s.sequence;
     }
   } catch (e) {
-    el.style.color = '#ff8a8a';
-    el.textContent = 'server unavailable';
+    statusEl.style.color = '#ff8a8a';
+    statusEl.textContent = 'server unavailable';
   }
-  setTimeout(poll, 1000);
+}
+
+async function togglePause() {
+  if (busy) return;
+  busy = true;
+  try {
+    const response = await fetch('/api/toggle', { method: 'POST' });
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+    const result = await response.json();
+    applyPaused(result.paused);
+    await refreshStatus();
+  } catch (e) {
+    statusEl.style.color = '#ff8a8a';
+    statusEl.textContent = '控制失败: ' + e.message;
+  } finally {
+    busy = false;
+  }
+}
+
+pauseButton.addEventListener('click', function () {
+  togglePause();
+  pauseButton.blur();
+});
+document.addEventListener('keydown', function (event) {
+  if (event.code === 'Space' && !event.repeat && document.activeElement !== pauseButton) {
+    event.preventDefault();
+    togglePause();
+  }
+});
+(async function poll() {
+  await refreshStatus();
+  setTimeout(poll, 500);
 })();
 </script>
 </body>
@@ -69,15 +120,17 @@ namespace RigolWaveStream
 
         private readonly int _port;
         private readonly FrameStore _store;
+        private readonly ScopeCollector _collector;
         private readonly object _logGate = new object();
         private TcpListener _listener;
         private Thread _acceptThread;
         private volatile bool _running;
 
-        public HttpServer(int port, FrameStore store)
+        public HttpServer(int port, FrameStore store, ScopeCollector collector)
         {
             _port = port;
             _store = store;
+            _collector = collector;
         }
 
         public void Start()
@@ -158,17 +211,32 @@ namespace RigolWaveStream
                         while (!string.IsNullOrEmpty(header));
 
                         string[] parts = requestLine.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
-                        if (parts.Length < 2 || !string.Equals(parts[0], "GET", StringComparison.OrdinalIgnoreCase))
+                        if (parts.Length < 2)
                         {
-                            SendText(stream, 405, "Method Not Allowed", "text/plain; charset=utf-8", "GET only");
+                            SendText(stream, 400, "Bad Request", "text/plain; charset=utf-8", "bad request");
                             return;
                         }
 
+                        string method = parts[0].ToUpperInvariant();
                         string path = parts[1];
                         int queryIndex = path.IndexOf('?');
                         if (queryIndex >= 0)
                         {
                             path = path.Substring(0, queryIndex);
+                        }
+
+                        if (method == "POST" && path == "/api/toggle")
+                        {
+                            bool paused = _collector.TogglePaused();
+                            SendBytes(stream, 200, "OK", "application/json; charset=utf-8",
+                                Encoding.UTF8.GetBytes("{\"paused\":" + (paused ? "true" : "false") + "}"));
+                            return;
+                        }
+
+                        if (method != "GET")
+                        {
+                            SendText(stream, 405, "Method Not Allowed", "text/plain; charset=utf-8", "GET or POST /api/toggle only");
+                            return;
                         }
 
                         switch (path)
@@ -199,7 +267,7 @@ namespace RigolWaveStream
                                 break;
                             case "/status.json":
                                 SendBytes(stream, 200, "OK", "application/json; charset=utf-8",
-                                    Encoding.UTF8.GetBytes(BuildStatusJson(_store.SnapshotFrame())));
+                                    Encoding.UTF8.GetBytes(BuildStatusJson(_store.SnapshotFrame(), _collector.PauseRequested)));
                                 break;
                             case "/favicon.ico":
                                 SendEmpty(stream, 204, "No Content");
@@ -298,12 +366,14 @@ namespace RigolWaveStream
             stream.Flush();
         }
 
-        private static string BuildStatusJson(WaveFrame frame)
+        private static string BuildStatusJson(WaveFrame frame, bool pauseRequested)
         {
             var sb = new StringBuilder(512);
             sb.Append('{');
             AppendNumber(sb, "sequence", frame.Sequence, false);
             AppendBool(sb, "connected", frame.Connected);
+            AppendBool(sb, "paused", frame.Paused);
+            AppendBool(sb, "pause_requested", pauseRequested);
             AppendString(sb, "model", frame.Model);
             AppendString(sb, "serial", frame.Serial);
             AppendNullableString(sb, "error", frame.Error);
@@ -326,6 +396,7 @@ namespace RigolWaveStream
             AppendNumber(sb, "sequence", frame.Sequence, false);
             AppendString(sb, "timestamp_utc", frame.TimestampUtc.ToString("o", CultureInfo.InvariantCulture));
             AppendBool(sb, "connected", frame.Connected);
+            AppendBool(sb, "paused", frame.Paused);
             AppendString(sb, "model", frame.Model);
             AppendString(sb, "serial", frame.Serial);
             AppendNullableString(sb, "error", frame.Error);

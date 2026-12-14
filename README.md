@@ -34,12 +34,26 @@ RigolWaveStream.exe --port 8765 --width 960 --height 600 --fps 30
 - 最新一帧 JSON：<http://127.0.0.1:8765/frame.json>
 - 轻量状态 JSON：<http://127.0.0.1:8765/status.json>
 - 最新一帧 JPEG：<http://127.0.0.1:8765/frame.jpg>
+- 暂停/恢复：`POST http://127.0.0.1:8765/api/toggle`
 
 OBS 中可直接添加“浏览器源”，URL 填 `http://127.0.0.1:8765/`；也可以用 VLC/ffmpeg 读取 `/stream.mjpeg`。按 `Ctrl+C` 或关闭命令行窗口退出。关闭 PulseMirror、UltraScope 等占用仪器的程序后再运行本工具。
 
 网页会按浏览器窗口自动缩放波形图：图像不会放大超过实际渲染分辨率（默认 960×600），窗口变小或浏览器页面放大时，图像会按比例缩小以适应视口，不会出现滚动条。如果希望长期使用更小的画面，可以启动时指定 `--width 800 --height 500`。
 
 程序连接时会发送 `:RUN`、`:KEY:LOCK DISable` 和 `:KEY:FORCe`，让示波器处于实时采集并解除前面板锁定。它每 2 秒重新读取一次档位、时基和采样率。如果 USB 设备暂时失效，工具会显示 `OFFLINE` 并每 3 秒尝试重连。
+
+## 暂停 / 释放前面板
+
+实时流运行时，示波器处于 `Rmt` 远程状态，物理按键和旋钮不可用。需要操作示波器时：
+
+1. 点击网页顶部按钮“暂停 / 释放面板”，或让网页标签页获得焦点后按空格键。
+2. 程序停止波形查询，发送 `:KEY:LOCK DISable` 和 `:KEY:FORCe` 释放前面板；PC 画面冻结，并显示 `PAUSED · FRONT PANEL RELEASED`。
+3. 在示波器上调整 div、时基、触发等。
+4. 再按空格键或点击“恢复采集”，程序发送 `:RUN` 并继续实时流。
+
+实时时按钮显示“暂停 / 释放面板”，暂停后变为“恢复采集”并黄色高亮。按钮状态和 `/status.json` 里的 `paused` / `pause_requested` 字段一致。正常退出程序时也会自动释放前面板。
+
+持续实时取数和前面板始终可操作在 DS1052E 上无法同时满足，所以采用这种暂停/恢复的分时方式。
 
 ## 数据格式
 
@@ -50,6 +64,7 @@ OBS 中可直接添加“浏览器源”，URL 填 `http://127.0.0.1:8765/`；�
   "sequence": 131,
   "timestamp_utc": "2026-12-14T12:50:00.0000000Z",
   "connected": true,
+  "paused": false,
   "model": "DS1152E",
   "serial": "DS1ET163363271",
   "points": 600,

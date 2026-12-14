@@ -68,7 +68,8 @@ namespace RigolWaveStream
 
             var store = new FrameStore();
             var renderer = new WaveRenderer(width, height, port);
-            var server = new HttpServer(port, store);
+            var collector = new ScopeCollector(store, renderer, fps);
+            var server = new HttpServer(port, store, collector);
             try
             {
                 server.Start();
@@ -79,7 +80,6 @@ namespace RigolWaveStream
                 return 1;
             }
 
-            var collector = new ScopeCollector(store, renderer, fps);
             collector.Start();
 
             Console.WriteLine("RigolWaveStream is running.");

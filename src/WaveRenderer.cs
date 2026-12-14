@@ -66,6 +66,10 @@ namespace RigolWaveStream
                     DrawChannel(g, frame.Ch2, Ch2Color, plot);
                     DrawChannel(g, frame.Ch1, Ch1Color, plot);
                     DrawChannelLabels(g, frame, plot);
+                    if (frame.Paused)
+                    {
+                        DrawPausedBanner(g, plot);
+                    }
                 }
                 else
                 {
@@ -213,6 +217,29 @@ namespace RigolWaveStream
                         plot.Width - 40, 70);
                     g.DrawString(frame.Error, _smallFont, brush, rect, format);
                 }
+            }
+        }
+
+        private void DrawPausedBanner(Graphics g, RectangleF plot)
+        {
+            const string text = "PAUSED · FRONT PANEL RELEASED";
+            SizeF size = g.MeasureString(text, _overlayFont);
+            var banner = new RectangleF(
+                plot.Left + (plot.Width - size.Width) / 2f - 18,
+                plot.Top + 16,
+                size.Width + 36,
+                size.Height + 12);
+
+            using (var background = new SolidBrush(Color.FromArgb(215, 12, 15, 17)))
+            using (var border = new Pen(Color.FromArgb(255, 216, 74), 2f))
+            {
+                g.FillRectangle(background, banner);
+                g.DrawRectangle(border, banner.X, banner.Y, banner.Width, banner.Height);
+            }
+
+            using (var brush = new SolidBrush(Color.FromArgb(255, 232, 160)))
+            {
+                g.DrawString(text, _overlayFont, brush, banner.Left + 18, banner.Top + 6);
             }
         }
 
